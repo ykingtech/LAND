@@ -1013,6 +1013,11 @@
             <input type="date" id="landPayDate" class="w-full p-2 border rounded mb-2">
             <input type="number" id="landPayAmount" placeholder="Amount" class="w-full p-2 border rounded mb-4">
             <button onclick="submitLandPayment()" class="w-full bg-blue-600 text-white font-bold py-2 rounded">Submit Payment</button>
+            <div class="grid grid-cols-2 gap-2 mt-3">
+                <button id="landUndoBtn" onclick="undoLastPayment('land')" class="bg-amber-100 text-amber-800 border border-amber-300 font-bold py-2 rounded disabled:opacity-40 disabled:cursor-not-allowed"><i class="fas fa-undo mr-1"></i> UNDO</button>
+                <button id="landRedoBtn" onclick="redoLastPayment('land')" class="bg-blue-100 text-blue-800 border border-blue-300 font-bold py-2 rounded disabled:opacity-40 disabled:cursor-not-allowed"><i class="fas fa-redo mr-1"></i> REDO</button>
+            </div>
+            <p class="text-[10px] text-gray-400 mt-2 text-center">Undo restores the balance and removes the linked finance entry.</p>
             <button onclick="document.getElementById('landPaymentModal').classList.add('hidden')" class="w-full mt-2 text-gray-500 text-xs">Cancel</button>
         </div>
     </div>
@@ -1131,6 +1136,10 @@
                 </div>
             </div>
             <div id="paymentCompleteMsg" class="hidden bg-green-100 text-green-800 p-4 rounded-xl text-center font-bold mb-6 border border-green-200"><i class="fas fa-check-circle mr-2"></i> FULLY PAID & CLOSED</div>
+            <div class="grid grid-cols-2 gap-3 mb-5">
+                <button id="paymentUndoBtn" onclick="undoLastPayment('block')" class="bg-amber-100 text-amber-800 border border-amber-300 px-3 py-2 rounded-lg hover:bg-amber-200 font-bold disabled:opacity-40 disabled:cursor-not-allowed"><i class="fas fa-undo mr-1"></i> UNDO LAST PAYMENT</button>
+                <button id="paymentRedoBtn" onclick="redoLastPayment('block')" class="bg-blue-100 text-blue-800 border border-blue-300 px-3 py-2 rounded-lg hover:bg-blue-200 font-bold disabled:opacity-40 disabled:cursor-not-allowed"><i class="fas fa-redo mr-1"></i> REDO PAYMENT</button>
+            </div>
             <h3 class="font-bold text-xs text-gray-400 uppercase mb-2">History</h3>
             <div class="overflow-y-auto max-h-40 border rounded-lg"><table class="w-full text-xs text-left"><tbody id="paymentHistoryList" class="divide-y"></tbody></table></div>
         </div>
@@ -1445,7 +1454,7 @@
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
         import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-        import { getFirestore, collection, collectionGroup, addDoc, deleteDoc, onSnapshot, query, where, orderBy, doc, updateDoc, arrayUnion, getDoc, getDocs, serverTimestamp, setDoc, deleteField } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+        import { getFirestore, collection, collectionGroup, addDoc, deleteDoc, onSnapshot, query, where, orderBy, doc, updateDoc, arrayUnion, getDoc, getDocs, serverTimestamp, setDoc, deleteField, runTransaction } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 
         // Constants and Globals
         let cInc = 0, cExp = 0;
@@ -1476,6 +1485,70 @@
         const app = initializeApp(firebaseConfig);
         const auth = getAuth(app);
         const db = getFirestore(app);
+
+        // Complete audit snapshots for safe payment Undo/Redo.
+        const paymentContextKey = (kind) => kind === 'land'
+            ? `land:${selectedLandId || ''}`
+            : `block:${currentProjId || ''}:${selectedBlockId || ''}`;
+
+        async function getPaymentActions(kind) {
+            const key = paymentContextKey(kind);
+            if(key.endsWith(':') || key.includes('::')) return [];
+            const snap = await getDocs(query(collection(db, 'payment_actions'), where('contextKey', '==', key)));
+            return snap.docs.map(d => ({ id: d.id, ref: d.ref, ...d.data() })).sort((a, b) => {
+                const av = a.createdAt?.seconds ? a.createdAt.seconds * 1000 : new Date(a.createdAt || 0).getTime();
+                const bv = b.createdAt?.seconds ? b.createdAt.seconds * 1000 : new Date(b.createdAt || 0).getTime();
+                return av - bv;
+            });
+        }
+
+        async function refreshPaymentActionButtons(kind) {
+            try {
+                const actions = await getPaymentActions(kind);
+                const undoBtn = document.getElementById(kind === 'land' ? 'landUndoBtn' : 'paymentUndoBtn');
+                const redoBtn = document.getElementById(kind === 'land' ? 'landRedoBtn' : 'paymentRedoBtn');
+                if(undoBtn) undoBtn.disabled = !actions.some(a => a.applied === true);
+                if(redoBtn) redoBtn.disabled = !actions.some(a => a.applied === false && a.canRedo !== false);
+            } catch(e) { console.error('Undo/Redo state error:', e); }
+        }
+
+        window.undoLastPayment = async (kind) => {
+            const actions = await getPaymentActions(kind);
+            const action = [...actions].reverse().find(a => a.applied === true);
+            if(!action) return alert('Nothing to undo for this account.');
+            if(!confirm(`Undo the last payment of Rs. ${(action.amount || 0).toLocaleString()}?\nThis restores the balance, history, due date and sold/closed status.`)) return;
+            try {
+                await runTransaction(db, async transaction => {
+                    const freshAction = await transaction.get(action.ref);
+                    if(!freshAction.exists() || freshAction.data().applied !== true) throw new Error('This payment was already changed.');
+                    transaction.set(doc(db, freshAction.data().targetPath), freshAction.data().beforeState);
+                    if(freshAction.data().financePath) transaction.delete(doc(db, freshAction.data().financePath));
+                    transaction.update(action.ref, { applied: false, undoneAt: new Date(), canRedo: true });
+                });
+                alert('Payment undone successfully. All linked changes were restored.');
+                if(kind === 'block') document.getElementById('paymentModal').classList.add('hidden');
+                await refreshPaymentActionButtons(kind);
+            } catch(e) { console.error(e); alert('Undo failed: ' + e.message); }
+        };
+
+        window.redoLastPayment = async (kind) => {
+            const actions = await getPaymentActions(kind);
+            const action = actions.find(a => a.applied === false && a.canRedo !== false);
+            if(!action) return alert('Nothing to redo for this account.');
+            if(!confirm(`Redo the payment of Rs. ${(action.amount || 0).toLocaleString()}?`)) return;
+            try {
+                await runTransaction(db, async transaction => {
+                    const freshAction = await transaction.get(action.ref);
+                    if(!freshAction.exists() || freshAction.data().applied !== false || freshAction.data().canRedo === false) throw new Error('This payment can no longer be redone.');
+                    transaction.set(doc(db, freshAction.data().targetPath), freshAction.data().afterState);
+                    if(freshAction.data().financePath) transaction.set(doc(db, freshAction.data().financePath), freshAction.data().financeData);
+                    transaction.update(action.ref, { applied: true, redoneAt: new Date() });
+                });
+                alert('Payment redone successfully.');
+                if(kind === 'block') document.getElementById('paymentModal').classList.add('hidden');
+                await refreshPaymentActionButtons(kind);
+            } catch(e) { console.error(e); alert('Redo failed: ' + e.message); }
+        };
 
         // Global Variable for Report Configuration
         let globalReportConfig = {
@@ -1769,24 +1842,41 @@ window.updateFinanceAccessPass = async () => {
             selectedLandBal = bal;
             if(document.getElementById('landPayInfo')) document.getElementById('landPayInfo').innerText = `${name} - Balance Due: Rs. ${bal.toLocaleString()}`;
             if(document.getElementById('landPaymentModal')) document.getElementById('landPaymentModal').classList.remove('hidden');
+            refreshPaymentActionButtons('land');
         };
 
         window.submitLandPayment = async () => {
              const amt = parseFloat(document.getElementById('landPayAmount').value);
              const date = document.getElementById('landPayDate').value;
-             if(!amt || !date) return alert("Enter Amount and Date");
+             if(!amt || amt <= 0 || !date) return alert("Enter a valid Amount and Date");
+             if(amt > selectedLandBal + 0.01 && !confirm('This payment is higher than the current balance. Continue?')) return;
              const landRef = doc(db, "company_lands", selectedLandId);
-             const landSnap = await getDoc(landRef);
-             if(landSnap.exists()) {
-                 const curPaid = landSnap.data().partPayment || 0;
-                 await updateDoc(landRef, { partPayment: curPaid + amt });
-             }
-             await addDoc(collection(db, "transactions"), {
-                 date: date, description: `Land Payment: ${document.getElementById('landPayInfo').innerText.split(' - ')[0]}`, amount: amt, type: 'Expense', category: 'Land Acquisition', landId: selectedLandId, timestamp: serverTimestamp()
-             });
-             document.getElementById('landPaymentModal').classList.add('hidden');
-             alert("Land Payment Recorded Successfully!");
-             document.getElementById('landPayAmount').value = "";
+             const financeRef = doc(collection(db, "transactions"));
+             const actionRef = doc(collection(db, "payment_actions"));
+             const redoActions = (await getPaymentActions('land')).filter(a => a.applied === false && a.canRedo !== false);
+             const financeData = {
+                 date, description: `Land Payment: ${document.getElementById('landPayInfo').innerText.split(' - ')[0]}`,
+                 amount: amt, type: 'Expense', category: 'Land Acquisition', landId: selectedLandId, timestamp: new Date()
+             };
+             try {
+                 await runTransaction(db, async transaction => {
+                     const landSnap = await transaction.get(landRef);
+                     if(!landSnap.exists()) throw new Error('Land record not found.');
+                     const beforeState = landSnap.data();
+                     const afterState = { ...beforeState, partPayment: (beforeState.partPayment || 0) + amt };
+                     redoActions.forEach(a => transaction.update(a.ref, { canRedo: false }));
+                     transaction.set(landRef, afterState);
+                     transaction.set(financeRef, financeData);
+                     transaction.set(actionRef, {
+                         contextKey: paymentContextKey('land'), kind: 'land', amount: amt,
+                         targetPath: landRef.path, financePath: financeRef.path, financeData,
+                         beforeState, afterState, applied: true, canRedo: true, createdAt: new Date()
+                     });
+                 });
+                 document.getElementById('landPaymentModal').classList.add('hidden');
+                 alert("Land Payment Recorded Successfully!");
+                 document.getElementById('landPayAmount').value = "";
+             } catch(e) { console.error(e); alert('Payment failed. No partial changes were saved.\n' + e.message); }
         };
 
         let currentLandHist = { id: null, name: '' };
@@ -1832,13 +1922,16 @@ window.updateFinanceAccessPass = async () => {
 
         window.deleteLandPayment = async (txId, landId, amount) => {
             if(!confirm('Delete this payment? The paid amount will be reduced.')) return;
-            await deleteDoc(doc(db, "transactions", txId));
+            const txRef = doc(db, "transactions", txId);
             const landRef = doc(db, "company_lands", landId);
-            const ls = await getDoc(landRef);
-            if(ls.exists()) {
-                const cur = ls.data().partPayment || 0;
-                await updateDoc(landRef, { partPayment: Math.max(0, cur - amount) });
-            }
+            const actionSnap = await getDocs(query(collection(db, 'payment_actions'), where('financePath', '==', txRef.path)));
+            await runTransaction(db, async transaction => {
+                const ls = await transaction.get(landRef);
+                if(!ls.exists()) throw new Error('Land record not found.');
+                transaction.delete(txRef);
+                transaction.update(landRef, { partPayment: Math.max(0, (ls.data().partPayment || 0) - amount) });
+                actionSnap.forEach(a => transaction.update(a.ref, { applied: false, canRedo: false, deletedFromHistoryAt: new Date() }));
+            });
             await renderLandHistory();
         };
 
@@ -1851,14 +1944,23 @@ window.updateFinanceAccessPass = async () => {
             const newAmount = parseFloat(input);
             if(isNaN(newAmount) || newAmount < 0) return alert('Invalid amount');
             const newDate = prompt('Edit date (YYYY-MM-DD):', cur.date || '') || cur.date;
-            await updateDoc(txRef, { amount: newAmount, date: newDate });
             const delta = newAmount - oldAmount;
             const landRef = doc(db, "company_lands", landId);
-            const ls = await getDoc(landRef);
-            if(ls.exists()) {
-                const part = ls.data().partPayment || 0;
-                await updateDoc(landRef, { partPayment: Math.max(0, part + delta) });
-            }
+            const actionSnap = await getDocs(query(collection(db, 'payment_actions'), where('financePath', '==', txRef.path)));
+            await runTransaction(db, async transaction => {
+                const ls = await transaction.get(landRef);
+                if(!ls.exists()) throw new Error('Land record not found.');
+                const afterState = { ...ls.data(), partPayment: Math.max(0, (ls.data().partPayment || 0) + delta) };
+                transaction.update(txRef, { amount: newAmount, date: newDate });
+                transaction.set(landRef, afterState);
+                actionSnap.forEach(a => {
+                    const d = a.data();
+                    transaction.update(a.ref, {
+                        amount: newAmount, afterState,
+                        financeData: { ...d.financeData, amount: newAmount, date: newDate }
+                    });
+                });
+            });
             await renderLandHistory();
         };
 
@@ -3473,6 +3575,7 @@ window.updateFinanceAccessPass = async () => {
         window.openPaymentModal = async (data) => {
             selectedBlockData = data; 
             if(document.getElementById('paymentModal')) document.getElementById('paymentModal').classList.remove('hidden');
+            refreshPaymentActionButtons('block');
             const isFin = data.status === 'sold_finished'; 
             const isEP = data.payment && data.payment.planType === 'EP';
             if(document.getElementById('addPaymentSection')) document.getElementById('addPaymentSection').style.display = isFin ? 'none' : 'block'; 
@@ -3603,59 +3706,79 @@ window.updateFinanceAccessPass = async () => {
         if(submitPayBtn) {
             submitPayBtn.addEventListener('click', async () => {
                 const amt = parseFloat(document.getElementById('newPayAmount').value); 
-                if(!amt) return;
-                const b = selectedBlockData;
-                let updateData = { "payment.history": arrayUnion({date: new Date(), amount: amt, type: 'Payment'}) };
-                
+                const enteredDate = document.getElementById('newPayDate').value;
+                if(!amt || amt <= 0 || !enteredDate) return alert('Enter a valid payment amount and date.');
+                const blockRef = doc(db, `projects/${currentProjId}/blocks/${selectedBlockId}`);
+                const financeRef = doc(collection(db, 'transactions'));
+                const actionRef = doc(collection(db, 'payment_actions'));
+                const redoActions = (await getPaymentActions('block')).filter(a => a.applied === false && a.canRedo !== false);
                 let closeAccount = false;
-
-                if (b.payment.planType === 'EP') {
-                    const dp = b.payment.epDetails.downPayment;
-                    if(dp.paid < (dp.required - 100)) {
-                        const newDpPaid = dp.paid + amt;
-                        updateData["payment.epDetails.downPayment.paid"] = newDpPaid;
-                        updateData["payment.history"] = arrayUnion({date: new Date(), amount: amt, type: 'Down Payment Part'});
-                        if(newDpPaid >= (dp.required - 100)) {
-                            updateData["payment.epDetails.downPayment.isComplete"] = true;
-                            const nextD = new Date(); nextD.setDate(nextD.getDate() + 30); 
-                            updateData["payment.nextPaymentDate"] = nextD;
-                        }
-                    } else {
-                        const settlementVal = parseFloat(document.getElementById('epRealtimeFuture').dataset.val || 999999999);
-                        const newEpPaid = (b.payment.epDetails.paidAmount || 0) + amt;
-                        updateData["payment.epDetails.paidAmount"] = newEpPaid;
-                        updateData["payment.history"] = arrayUnion({date: new Date(), amount: amt, type: 'Installment'});
-                        
-                        if(amt >= (settlementVal - 100)) {
-                            closeAccount = true;
-                            updateData["status"] = "sold_finished";
-                            updateData["payment.epDetails.totalPayable"] = newEpPaid; 
-                        } else if(newEpPaid >= (b.payment.epDetails.totalPayable - 100)) {
-                            closeAccount = true;
-                            updateData["status"] = "sold_finished";
-                        } else {
-                            const cycleDays = parseInt(b.payment.epDetails.cycleDays || 30);
-                            const currentNext = b.payment.nextPaymentDate.seconds ? new Date(b.payment.nextPaymentDate.seconds*1000) : new Date(b.payment.nextPaymentDate);
-                            const oneInst = b.payment.epDetails.totalPayable / b.payment.epDetails.months;
-                            if(amt >= (oneInst/2)) { 
-                                currentNext.setDate(currentNext.getDate() + cycleDays); 
-                                updateData["payment.nextPaymentDate"] = currentNext; 
+                try {
+                    await runTransaction(db, async transaction => {
+                        const blockSnap = await transaction.get(blockRef);
+                        if(!blockSnap.exists()) throw new Error('Block record not found.');
+                        const beforeState = blockSnap.data();
+                        if(!beforeState.payment) throw new Error('Payment plan not found.');
+                        const payment = { ...beforeState.payment, history: [...(beforeState.payment.history || [])] };
+                        let historyType = 'Payment';
+                        if(payment.planType === 'EP') {
+                            const epDetails = { ...payment.epDetails, downPayment: { ...payment.epDetails.downPayment } };
+                            const dp = epDetails.downPayment;
+                            if(dp.paid < (dp.required - 100)) {
+                                historyType = 'Down Payment Part';
+                                dp.paid += amt;
+                                if(dp.paid >= (dp.required - 100)) {
+                                    dp.isComplete = true;
+                                    const nextD = new Date(enteredDate + 'T00:00:00');
+                                    nextD.setDate(nextD.getDate() + parseInt(epDetails.cycleDays || 30));
+                                    payment.nextPaymentDate = nextD;
+                                }
+                            } else {
+                                historyType = 'Installment';
+                                const settlementVal = parseFloat(document.getElementById('epRealtimeFuture').dataset.val || 999999999);
+                                epDetails.paidAmount = (epDetails.paidAmount || 0) + amt;
+                                if(amt >= (settlementVal - 100)) {
+                                    closeAccount = true;
+                                    epDetails.totalPayable = epDetails.paidAmount;
+                                } else if(epDetails.paidAmount >= (epDetails.totalPayable - 100)) {
+                                    closeAccount = true;
+                                } else {
+                                    const cycleDays = parseInt(epDetails.cycleDays || 30);
+                                    const currentNext = payment.nextPaymentDate?.seconds ? new Date(payment.nextPaymentDate.seconds * 1000) : new Date(payment.nextPaymentDate || enteredDate);
+                                    const oneInst = epDetails.totalPayable / epDetails.months;
+                                    if(amt >= (oneInst / 2)) {
+                                        currentNext.setDate(currentNext.getDate() + cycleDays);
+                                        payment.nextPaymentDate = currentNext;
+                                    }
+                                }
                             }
+                            payment.epDetails = epDetails;
+                        } else {
+                            const prevPaid = payment.history.reduce((sum, h) => sum + (h.amount || 0), 0);
+                            if(prevPaid + amt >= (beforeState.soldPrice - 100)) closeAccount = true;
                         }
-                    }
-                } else {
-                    const prevPaid = (b.payment.history || []).reduce((sum, h) => sum + (h.amount || 0), 0);
-                    const currentPaid = prevPaid + amt;
-                    if (currentPaid >= b.soldPrice - 100) {
-                        closeAccount = true;
-                        updateData["status"] = "sold_finished";
-                    }
+                        payment.history.push({ date: new Date(enteredDate + 'T00:00:00'), amount: amt, type: historyType });
+                        const afterState = { ...beforeState, payment, status: closeAccount ? 'sold_finished' : beforeState.status };
+                        const financeData = {
+                            date: enteredDate, description: `Payment: ${beforeState.name}`, amount: amt,
+                            type: 'Income', category: currentProjName || 'General', timestamp: new Date()
+                        };
+                        redoActions.forEach(a => transaction.update(a.ref, { canRedo: false }));
+                        transaction.set(blockRef, afterState);
+                        transaction.set(financeRef, financeData);
+                        transaction.set(actionRef, {
+                            contextKey: paymentContextKey('block'), kind: 'block', amount: amt,
+                            targetPath: blockRef.path, financePath: financeRef.path, financeData,
+                            beforeState, afterState, applied: true, canRedo: true, createdAt: new Date()
+                        });
+                    });
+                    document.getElementById('paymentModal').classList.add('hidden');
+                    document.getElementById('newPayAmount').value = '';
+                    alert(closeAccount ? "Payment Added & Account Closed!" : "Payment Added!");
+                } catch(e) {
+                    console.error(e);
+                    alert('Payment failed. No partial changes were saved.\n' + e.message);
                 }
-
-                await updateDoc(doc(db, `projects/${currentProjId}/blocks/${selectedBlockId}`), updateData);
-                await recordDailyTransaction(`Payment: ${b.name}`, amt, 'income', currentProjName);
-                document.getElementById('paymentModal').classList.add('hidden');
-                alert(closeAccount ? "Payment Added & Account Closed!" : "Payment Added!");
             });
         }
 
